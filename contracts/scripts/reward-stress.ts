@@ -27,6 +27,8 @@ import FactoryArtifact from "@uniswap/v3-core/artifacts/contracts/UniswapV3Facto
 import NPMArtifact from "@uniswap/v3-periphery/artifacts/contracts/NonfungiblePositionManager.sol/NonfungiblePositionManager.json";
 import RouterArtifact from "@uniswap/v3-periphery/artifacts/contracts/SwapRouter.sol/SwapRouter.json";
 
+import { deployPad } from "./deployPad";
+
 const E18 = 10n ** 18n;
 const POOL_FEE = 10_000;
 const START_FDV = 3n * E18;
@@ -74,12 +76,12 @@ async function main() {
     await ethers.getContractFactoryFromArtifact(RouterArtifact)
   ).deploy(v3Factory.target, weth.target);
 
-  const pad = await (
-    await ethers.getContractFactory("PotatoPad")
-  ).deploy(
-    treasury.address, START_FDV, TOP_FDV, ANTI_SNIPE_BLOCKS,
-    v3Factory.target, npm.target, weth.target, deployer.address, []
-  );
+  const { pad } = await deployPad({
+    treasury: treasury.address, startFdvWei: START_FDV, topFdvWei: TOP_FDV,
+    antiSnipeBlocks: ANTI_SNIPE_BLOCKS, v3Factory: v3Factory.target,
+    positionManager: npm.target, weth: weth.target, owner: deployer.address,
+    bannedWords: [],
+  });
   const locker = await ethers.getContractAt("PotatoFeeLocker", await pad.locker());
 
   const args = ["Yam", "YAM", NO_META, ethers.id("stress"), CREATOR_FEE_BPS] as const;

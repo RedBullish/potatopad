@@ -7,6 +7,8 @@ import PoolArtifact from "@uniswap/v3-core/artifacts/contracts/UniswapV3Pool.sol
 import NPMArtifact from "@uniswap/v3-periphery/artifacts/contracts/NonfungiblePositionManager.sol/NonfungiblePositionManager.json";
 import RouterArtifact from "@uniswap/v3-periphery/artifacts/contracts/SwapRouter.sol/SwapRouter.json";
 
+import { deployPad } from "../scripts/deployPad";
+
 const E18 = 10n ** 18n;
 const TOTAL_SUPPLY = 1_000_000_000n * E18;
 const MAX_WALLET = TOTAL_SUPPLY / 50n; // 2%
@@ -93,12 +95,12 @@ async function deployFixture() {
   const [deployer, treasury, creator, alice, bob] = await ethers.getSigners();
   const { weth, v3Factory, npm, router } = await deployRealUniswap();
 
-  const pad = await (
-    await ethers.getContractFactory("PotatoPad")
-  ).deploy(
-    treasury.address, START_FDV, TOP_FDV, ANTI_SNIPE_BLOCKS,
-    v3Factory.target, npm.target, weth.target, deployer.address, BANNED_SEED
-  );
+  const { pad } = await deployPad({
+    treasury: treasury.address, startFdvWei: START_FDV, topFdvWei: TOP_FDV,
+    antiSnipeBlocks: ANTI_SNIPE_BLOCKS, v3Factory: v3Factory.target,
+    positionManager: npm.target, weth: weth.target, owner: deployer.address,
+    bannedWords: BANNED_SEED,
+  });
   const locker = await ethers.getContractAt("PotatoFeeLocker", await pad.locker());
 
   return { deployer, treasury, creator, alice, bob, weth, v3Factory, npm, router, pad, locker };
@@ -169,21 +171,26 @@ describe("PotatoPad v2 (direct-to-Uniswap single-sided launch)", () => {
     it("rejects bad config", async () => {
       const { deployer, treasury, v3Factory, npm, weth } = await loadFixture(deployFixture);
       const F = await ethers.getContractFactory("PotatoPad");
-      const tail = [v3Factory.target, npm.target, weth.target, deployer.address, BANNED_SEED];
-      await expect(
-        F.deploy(ethers.ZeroAddress, START_FDV, TOP_FDV, ANTI_SNIPE_BLOCKS, ...tail)
-      ).to.be.revertedWithCustomError(F, "InvalidConfig");
-      await expect(
-        F.deploy(treasury.address, 0, TOP_FDV, ANTI_SNIPE_BLOCKS, ...tail)
-      ).to.be.revertedWithCustomError(F, "InvalidConfig");
-      // top must exceed start
-      await expect(
-        F.deploy(treasury.address, TOP_FDV, START_FDV, ANTI_SNIPE_BLOCKS, ...tail)
-      ).to.be.revertedWithCustomError(F, "InvalidConfig");
-      // owner must be non-zero
-      await expect(
-        F.deploy(treasury.address, START_FDV, TOP_FDV, ANTI_SNIPE_BLOCKS, v3Factory.target, npm.target, weth.target, ethers.ZeroAddress, BANNED_SEED)
-      ).to.be.revertedWithCustomError(F, "InvalidConfig");
+      // Config is validated in `initialize`, which the proxy constructor
+      // delegatecalls — so a bad config reverts the whole proxy deployment and
+      // the pad can never exist misconfigured.
+      const base = {
+        treasury: treasury.address, startFdvWei: START_FDV, topFdvWei: TOP_FDV,
+        antiSnipeBlocks: ANTI_SNIPE_BLOCKS, v3Factory: v3Factory.target,
+        positionManager: npm.target, weth: weth.target, owner: deployer.address,
+        bannedWords: BANNED_SEED,
+      };
+      const bad = (over: object) =>
+        expect(deployPad({ ...base, ...over })).to.be.revertedWithCustomError(F, "InvalidConfig");
+
+      await bad({ treasury: ethers.ZeroAddress });
+      await bad({ startFdvWei: 0 });
+      await bad({ topFdvWei: 0 });
+      await bad({ startFdvWei: TOP_FDV, topFdvWei: START_FDV }); // top must exceed start
+      await bad({ owner: ethers.ZeroAddress });
+      await bad({ v3Factory: ethers.ZeroAddress });
+      await bad({ positionManager: ethers.ZeroAddress });
+      await bad({ weth: ethers.ZeroAddress });
     });
   });
 
@@ -628,12 +635,12 @@ describe("PotatoPad v2 (direct-to-Uniswap single-sided launch)", () => {
       const [deployer, , creator, bob] = await ethers.getSigners();
       const { weth, v3Factory, npm, router } = await deployRealUniswap();
       const revTreasury = await (await ethers.getContractFactory("RevertingTreasury")).deploy();
-      const pad = await (
-        await ethers.getContractFactory("PotatoPad")
-      ).deploy(
-        revTreasury.target, START_FDV, TOP_FDV, ANTI_SNIPE_BLOCKS,
-        v3Factory.target, npm.target, weth.target, deployer.address, BANNED_SEED
-      );
+      const { pad } = await deployPad({
+        treasury: revTreasury.target, startFdvWei: START_FDV, topFdvWei: TOP_FDV,
+        antiSnipeBlocks: ANTI_SNIPE_BLOCKS, v3Factory: v3Factory.target,
+        positionManager: npm.target, weth: weth.target, owner: deployer.address,
+        bannedWords: BANNED_SEED,
+      });
       const locker = await ethers.getContractAt("PotatoFeeLocker", await pad.locker());
 
       const tokenAddr = await pad.connect(creator).createToken.staticCall("Rev", "REV", NO_META, saltFor("Rev"));

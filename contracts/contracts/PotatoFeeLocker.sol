@@ -122,8 +122,20 @@ contract PotatoFeeLocker is IERC721Receiver, ReentrancyGuard {
     error InvalidTreasuryShare();
     error RewardSplitLocked();
 
-    constructor(INonfungiblePositionManager positionManager_, IWETH9 weth_, address treasury_) {
-        pad = msg.sender;
+    /// @param pad_ The launchpad this locker serves — the PotatoPad PROXY address,
+    ///        pinned here forever. Passed explicitly rather than read from
+    ///        `msg.sender` because the locker is now created by {PotatoPadParts}
+    ///        on the pad's behalf (the pad cannot carry this contract's creation
+    ///        code in its own runtime and stay under the 24 KB limit). The pad
+    ///        re-reads every field below and reverts unless they match what it
+    ///        asked for, so a mis-wired locker can never reach production.
+    constructor(
+        address pad_,
+        INonfungiblePositionManager positionManager_,
+        IWETH9 weth_,
+        address treasury_
+    ) {
+        pad = pad_;
         positionManager = positionManager_;
         weth = weth_;
         treasury = treasury_;

@@ -225,7 +225,9 @@ contract PotatoCurvePad is ReentrancyGuard {
         actualStartFdv = _fdvFromSqrtPriceX96(TickMath.getSqrtRatioAtTick(floor_));
         actualTopFdv = _fdvFromSqrtPriceX96(TickMath.getSqrtRatioAtTick(ceil_));
 
-        locker = new PotatoFeeLocker(positionManager_, weth_, treasury_);
+        // address(this) == msg.sender here (constructor), so the locker binds to
+        // this pad exactly as before; PotatoFeeLocker now just takes it explicitly.
+        locker = new PotatoFeeLocker(address(this), positionManager_, weth_, treasury_);
         // The factories are deployed EXTERNALLY (the pad's own initcode cannot
         // carry theirs — EIP-3860) and wired here with full verification, so a
         // mis-wired deployment reverts instead of launching broken tokens. The

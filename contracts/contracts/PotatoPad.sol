@@ -3,8 +3,9 @@ pragma solidity 0.8.24;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
+import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
 
 // PotatoToken is imported for the `setPool` cast only. The token CREATION
 // bytecode lives in {PotatoTokenFactory} — see there for why (EIP-170).
@@ -14,6 +15,7 @@ import {PotatoFeeLocker} from "./PotatoFeeLocker.sol";
 // the full contract risks the EIP-170 size ceiling this pad already sits near.
 import {IPotatoRewardTokenBind} from "./interfaces/IPotatoRewardTokenBind.sol";
 import {PotatoTokenFactory} from "./PotatoTokenFactory.sol";
+import {PotatoPadParts} from "./PotatoPadParts.sol";
 import {TickMath} from "./libraries/TickMath.sol";
 import {
     IUniswapV3Factory,
@@ -46,7 +48,48 @@ import {
 ///         orderings (token0 or token1).
 ///
 ///         This is an MVP for demonstration. It is NOT audited.
-contract PotatoPad is ReentrancyGuard {
+/// @dev    UPGRADEABILITY. This contract is the IMPLEMENTATION behind a
+///         {PotatoPadProxy} (stock ERC-1967 / UUPS). Callers, pools and indexers
+///         only ever see the PROXY address, and that address does not change when
+///         the logic is upgraded. Before this, shipping new pad logic meant
+///         deploying a new pad, which reset attribution, stranded that pad's fee
+///         locker, and forced the frontend to carry another legacy-pad entry.
+///
+///         WHAT THE PROXY PINS: the pool creator, the emitter of every launch
+///         event, and each token's immutable `pad`.
+///
+///         WHAT IT DOES NOT PIN: the token's explorer "created by". Tokens are
+///         CREATE2-deployed by {PotatoTokenFactory}, so that address is the
+///         token's on-chain deployer. It is set once here and must be treated as
+///         part of the attribution surface — see invariant 3.
+///
+///         FOUR INVARIANTS, load-bearing for every future implementation.
+///         Breaking any of them silently de-lists the pad:
+///
+///         1. The {TokenCreated}, {Launched}, {DevBuy} and {RewardTokenLaunched}
+///            event signatures never change. Pinned in `test/upgrade.test.ts`
+///            and re-checked by `scripts/upgrade.ts` before it deploys anything.
+///         2. {TOTAL_SUPPLY}, {MAX_WALLET} and the token creation code never
+///            change — they feed the CREATE2 init-code hash, so changing them
+///            moves every future token address off the derivation off-chain
+///            tooling reproduces. This also pins the compiler settings.
+///         3. {tokenFactory} never changes. It is the CREATE2 deployer of record
+///            for every token; repointing it moves the "created by" attribution
+///            even though the pad address stayed put.
+///         4. Storage is APPEND-ONLY. Never reorder, retype or delete a slot;
+///            append and shrink {__gap} by the same amount.
+///
+///         TRUST BOUNDARY. `_authorizeUpgrade` is gated on the same {owner} as
+///         the rest of the admin surface, so an upgrade is FORWARD-LOOKING only.
+///         It cannot reach already-launched tokens (ownerless, immutable `pad`,
+///         one-shot hooks already spent) or locked LP principal ({PotatoFeeLocker}
+///         is a plain NON-upgradeable contract with no exit path, so the permanent
+///         lock and the fee split can never be upgraded away). It CAN change
+///         future launch economics and mass-redirect FUTURE creator fees.
+///         Renouncing {owner} to address(0) freezes the blacklist, the fee
+///         redirect AND upgradeability together — one irreversible transaction
+///         that makes the pad fully immutable forever.
+contract PotatoPad is Initializable, UUPSUpgradeable {
     using SafeERC20 for IERC20;
 
     // ---------------------------------------------------------------- types --
@@ -97,40 +140,57 @@ contract PotatoPad is ReentrancyGuard {
     ///         this only iterates under an active griefing attack.
     uint256 public constant MAX_SALT_TRIES = 64;
 
-    // ----------------------------------------------------------- immutables --
+    // -------------------------------------------------------------- storage --
+    //
+    // APPEND-ONLY. Everything below lives in PROXY storage and is written once by
+    // {initialize}. These were `immutable` before the pad went upgradeable, but
+    // immutables live in the IMPLEMENTATION's bytecode rather than proxy storage,
+    // so every upgrade would have had to re-embed all fourteen identically or
+    // silently change launch economics. Storage removes that class of mistake:
+    // an upgrade inherits the live config by construction.
 
     /// @notice Receives the protocol half of all LP fees (via the locker).
-    address public immutable treasury;
-
-    /// @notice Fully-diluted valuation (ETH wei) targeted at the range floor…
-    uint256 public immutable targetStartFdv;
-    /// @notice …and at the range ceiling.
-    uint256 public immutable targetTopFdv;
-
-    /// @notice Actual FDV (ETH wei) the aligned floor tick produces (~targetStartFdv).
-    uint256 public immutable actualStartFdv;
-    /// @notice Actual FDV (ETH wei) the aligned ceiling tick produces (~targetTopFdv).
-    uint256 public immutable actualTopFdv;
+    /// @dev Packed with the two ticks below: 20 + 3 + 3 = 26 bytes, one slot.
+    address public treasury;
 
     /// @notice Range bounds in the "token == token0" convention (price = WETH/token),
     ///         aligned to TICK_SPACING. Both negative for these economics. For the
     ///         token1 orientation the signs are flipped at launch. `tickFloor` is
     ///         the launch/open price, `tickCeil` is the range ceiling.
-    int24 public immutable tickFloor;
-    int24 public immutable tickCeil;
+    int24 public tickFloor;
+    int24 public tickCeil;
+
+    /// @notice Fully-diluted valuation (ETH wei) targeted at the range floor…
+    uint256 public targetStartFdv;
+    /// @notice …and at the range ceiling.
+    uint256 public targetTopFdv;
+
+    /// @notice Actual FDV (ETH wei) the aligned floor tick produces (~targetStartFdv).
+    uint256 public actualStartFdv;
+    /// @notice Actual FDV (ETH wei) the aligned ceiling tick produces (~targetTopFdv).
+    uint256 public actualTopFdv;
 
     /// @notice Anti-snipe window length (in blocks) applied to each launched token.
-    uint256 public immutable antiSnipeBlocks;
+    uint256 public antiSnipeBlocks;
 
-    IUniswapV3Factory public immutable v3Factory;
-    INonfungiblePositionManager public immutable positionManager;
-    IWETH9 public immutable weth;
-    PotatoFeeLocker public immutable locker;
+    IUniswapV3Factory public v3Factory;
+    INonfungiblePositionManager public positionManager;
+    IWETH9 public weth;
+
+    /// @notice The permanent LP vault. Created ONCE by {initialize} and never
+    ///         replaceable: it custodies every launched position forever, so one
+    ///         locker serves the pad across every future upgrade. This is what
+    ///         stops an upgrade from fragmenting creator fees the way each
+    ///         previous pad REDEPLOY did.
+    PotatoFeeLocker public locker;
+
     /// @notice Deploys launch tokens on this pad's behalf, and the CREATE2 deployer
     ///         every token address derives from. See {PotatoTokenFactory}.
-    PotatoTokenFactory public immutable tokenFactory;
-
-    // -------------------------------------------------------------- storage --
+    /// @dev INVARIANT 3: this is the token's on-chain "created by". Set once in
+    ///      {initialize}, deliberately given no setter, and asserted unchanged
+    ///      across upgrades by `scripts/upgrade.ts`. Repointing it would move
+    ///      attribution even though the pad address stayed the same.
+    PotatoTokenFactory public tokenFactory;
 
     mapping(address => TokenInfo) public tokens;
     address[] public allTokens;
@@ -157,6 +217,18 @@ contract PotatoPad is ReentrancyGuard {
     /// @notice Normalized name/symbol hashes that {createToken} rejects — the
     ///         on-chain anti-vampire shield for curated "ancient" runners.
     mapping(bytes32 => bool) public banned;
+
+    /// @dev Reentrancy status: 0 = uninitialized, 1 = not entered, 2 = entered.
+    ///      Hand-rolled rather than OpenZeppelin's {ReentrancyGuard} because that
+    ///      one seeds its slot in a CONSTRUCTOR, which never runs against proxy
+    ///      storage — it would leave the slot at 0 and pay a cold zero-to-nonzero
+    ///      SSTORE on the first launch of the pad's life. {initialize} seeds this.
+    uint256 private _entered;
+
+    /// @dev Reserved so future implementations can add state WITHOUT colliding
+    ///      with anything above. Adding a variable = shrink this by its slot
+    ///      count. See invariant 4 in the header.
+    uint256[50] private __gap;
 
     // --------------------------------------------------------------- events --
 
@@ -199,6 +271,7 @@ contract PotatoPad is ReentrancyGuard {
     error LaunchGriefed();
     error Banned();
     error OnlyOwner();
+    error Reentrancy();
 
     // ------------------------------------------------------------- modifiers --
 
@@ -207,9 +280,35 @@ contract PotatoPad is ReentrancyGuard {
         _;
     }
 
+    /// @dev Proxy-safe reentrancy guard. See {_entered} for why this isn't OZ's.
+    modifier nonReentrant() {
+        if (_entered == 2) revert Reentrancy();
+        _entered = 2;
+        _;
+        _entered = 1;
+    }
+
     // ---------------------------------------------------------- constructor --
 
-    constructor(
+    /// @dev The implementation itself must never be usable. An initializable
+    ///      contract left uninitialized can be seized by anyone, and on a UUPS
+    ///      implementation that means calling `upgradeToAndCall` ON THE
+    ///      IMPLEMENTATION and delegatecalling arbitrary code from it. Locking the
+    ///      initializers here is what makes that unreachable. Proxy state is set
+    ///      atomically by {PotatoPadProxy}'s constructor, which delegatecalls
+    ///      {initialize}.
+    constructor() {
+        _disableInitializers();
+    }
+
+    /// @notice One-time setup, delegatecalled by the proxy constructor. Takes the
+    ///         arguments the old constructor took, plus the parts deployer — so
+    ///         deployment config is otherwise unchanged; only where it lives
+    ///         (proxy storage rather than implementation bytecode) has moved.
+    /// @param parts_ Creates this pad's {PotatoFeeLocker} and {PotatoTokenFactory}.
+    ///        Untrusted: both are re-read and checked field by field below.
+    function initialize(
+        PotatoPadParts parts_,
         address treasury_,
         uint256 startFdvWei_,
         uint256 topFdvWei_,
@@ -219,11 +318,12 @@ contract PotatoPad is ReentrancyGuard {
         IWETH9 weth_,
         address owner_,
         string[] memory initialBannedWords_
-    ) {
+    ) external initializer {
         if (
             treasury_ == address(0) || owner_ == address(0) || startFdvWei_ == 0 || topFdvWei_ == 0
                 || topFdvWei_ <= startFdvWei_ || address(v3Factory_) == address(0)
                 || address(positionManager_) == address(0) || address(weth_) == address(0)
+                || address(parts_) == address(0)
         ) revert InvalidConfig();
 
         treasury = treasury_;
@@ -249,18 +349,36 @@ contract PotatoPad is ReentrancyGuard {
         actualStartFdv = _fdvFromSqrtPriceX96(TickMath.getSqrtRatioAtTick(floor_));
         actualTopFdv = _fdvFromSqrtPriceX96(TickMath.getSqrtRatioAtTick(ceil_));
 
-        locker = new PotatoFeeLocker(positionManager_, weth_, treasury_);
-        // After the locker: the factory bakes its address into every token's
-        // constructor args (the locker must be anti-snipe/reward exempt).
-        tokenFactory = new PotatoTokenFactory(
-            address(this),
-            address(positionManager_),
-            address(locker),
-            address(weth_),
-            TOTAL_SUPPLY,
-            MAX_WALLET,
-            antiSnipeBlocks_
+        // Created HERE, during initialization, rather than handed in ready-made:
+        // this call is delegatecalled by the proxy, so `address(this)` is the
+        // PROXY, and both children are pinned to the stable pad address for good.
+        //
+        // The deployment is delegated to {PotatoPadParts} only because this pad
+        // cannot carry two contracts' creation code in its own runtime and stay
+        // under the 24 KB limit. (When they were created in the pad's CONSTRUCTOR
+        // that code lived in creation bytecode and never reached runtime; going
+        // upgradeable is what moved it.) {PotatoPadParts} is untrusted, so verify
+        // everything it returns: a locker or factory bound to another pad, or
+        // wired to different economics than we just committed, must never be
+        // adopted.
+        (PotatoFeeLocker locker_, PotatoTokenFactory factory_) = parts_.deploy(
+            address(this), positionManager_, weth_, treasury_, TOTAL_SUPPLY, MAX_WALLET, antiSnipeBlocks_
         );
+        if (
+            locker_.pad() != address(this)
+                || address(locker_.positionManager()) != address(positionManager_)
+                || address(locker_.weth()) != address(weth_) || locker_.treasury() != treasury_
+        ) revert InvalidConfig();
+        if (
+            factory_.pad() != address(this) || factory_.locker() != address(locker_)
+                || factory_.positionManager() != address(positionManager_)
+                || factory_.weth() != address(weth_) || factory_.totalSupply() != TOTAL_SUPPLY
+                || factory_.maxWallet() != MAX_WALLET || factory_.antiSnipeBlocks() != antiSnipeBlocks_
+        ) revert InvalidConfig();
+        locker = locker_;
+        tokenFactory = factory_;
+
+        _entered = 1; // seed the guard warm; see {_entered}
 
         owner = owner_;
         emit OwnershipTransferred(address(0), owner_);
@@ -268,6 +386,18 @@ contract PotatoPad is ReentrancyGuard {
             banned[_normHash(bytes(initialBannedWords_[i]))] = true;
         }
     }
+
+    /// @notice Implementation version, bumped on every upgrade. Lets indexers and
+    ///         terminals detect that the logic behind the (unchanged) pad address
+    ///         moved, without having to watch {Upgraded} logs.
+    function version() external pure virtual returns (string memory) {
+        return "2.0.0";
+    }
+
+    /// @inheritdoc UUPSUpgradeable
+    /// @dev Same authority as the rest of the admin surface — see the trust
+    ///      boundary in the contract header. Renouncing {owner} freezes upgrades.
+    function _authorizeUpgrade(address) internal override onlyOwner {}
 
     // -------------------------------------------------------------- actions --
 

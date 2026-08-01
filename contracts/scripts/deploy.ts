@@ -7,6 +7,8 @@ import NPMArtifact from "@uniswap/v3-periphery/artifacts/contracts/NonfungiblePo
 import { hasV3Stack, requireV3Stack } from "./lib/canonical";
 import { verifyOnBlockscout } from "./lib/verify";
 
+import { deployPad } from "./deployPad";
+
 /**
  * Deploys PotatoPad.
  *
@@ -78,15 +80,21 @@ async function main() {
     throw new Error(`no Uniswap V3 addresses configured for network '${network.name}'`);
   }
 
-  const pad = await (
-    await ethers.getContractFactory("PotatoPad")
-  ).deploy(treasury, startFdv, topFdv, antiSnipeBlocks, factory, npm, weth, owner, ANCIENT_BANNED);
-  await pad.waitForDeployment();
+  // Implementation + {PotatoPadProxy}. `pad` is the PROXY — the permanent
+  // address that creates every pool and emits every launch event. Upgrades
+  // replace `impl`; this address never changes again.
+  const { pad, impl, parts } = await deployPad({
+    treasury, startFdvWei: startFdv, topFdvWei: topFdv, antiSnipeBlocks,
+    v3Factory: factory, positionManager: npm, weth, owner,
+    bannedWords: ANCIENT_BANNED,
+  });
   const locker = await pad.locker();
   const tokenFactory = await pad.tokenFactory();
   const [actualStart, actualTop] = await Promise.all([pad.actualStartFdv(), pad.actualTopFdv()]);
 
-  console.log(`PotatoPad:          ${pad.target}`);
+  console.log(`PotatoPad (proxy):  ${pad.target}   <-- THE pad address, forever`);
+  console.log(`  implementation:   ${impl.target}   <-- upgradeable; the proxy above is not`);
+  console.log(`  partsDeployer:    ${parts.target}`);
   console.log(`PotatoFeeLocker:    ${locker}`);
   console.log(`PotatoTokenFactory: ${tokenFactory}  (CREATE2 deployer for launches)`);
   console.log(
@@ -95,9 +103,18 @@ async function main() {
 
   const out = {
     network: network.name,
+    // The proxy — the permanent, canonical pad address. This is what the
+    // frontend, indexers and terminals record; it does NOT change on upgrade.
     pad: pad.target,
+    // The logic behind it at the time of this deploy. Bump via scripts/upgrade.ts.
+    implementation: impl.target,
+    partsDeployer: parts.target,
     locker,
+    // INVARIANT: the token's on-chain "created by". Must not change on upgrade.
     tokenFactory,
+    tokenCreationCodeHash: ethers.keccak256(
+      (await ethers.getContractFactory("PotatoToken")).bytecode,
+    ),
     treasury,
     owner,
     bannedSeed: ANCIENT_BANNED,
@@ -118,12 +135,14 @@ async function main() {
   // hand here, so we verify what we constructed directly: the pad and the locker.
   if (!isLocal) {
     console.log(`\nverifying on ${network.name} Blockscout (best-effort)...`);
-    await verifyOnBlockscout(pad.target as string, "contracts/PotatoPad.sol:PotatoPad", [
-      treasury, startFdv, topFdv, antiSnipeBlocks, factory, npm, weth, owner, ANCIENT_BANNED,
-    ]);
+    // The IMPLEMENTATION takes no constructor args now; the proxy takes the impl
+    // address plus the initialize calldata. Verify each separately so explorers
+    // resolve the pair and show the pad's real ABI at the proxy address.
+    await verifyOnBlockscout(impl.target as string, "contracts/PotatoPad.sol:PotatoPad", []);
     await verifyOnBlockscout(locker as string, "contracts/PotatoFeeLocker.sol:PotatoFeeLocker", [
-      npm, weth, treasury,
+      pad.target, npm, weth, treasury,
     ]);
+    await verifyOnBlockscout(parts.target as string, "contracts/PotatoPadParts.sol:PotatoPadParts", []);
   }
 }
 

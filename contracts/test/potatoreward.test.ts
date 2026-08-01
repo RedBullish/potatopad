@@ -8,6 +8,8 @@ import FactoryArtifact from "@uniswap/v3-core/artifacts/contracts/UniswapV3Facto
 import NPMArtifact from "@uniswap/v3-periphery/artifacts/contracts/NonfungiblePositionManager.sol/NonfungiblePositionManager.json";
 import RouterArtifact from "@uniswap/v3-periphery/artifacts/contracts/SwapRouter.sol/SwapRouter.json";
 
+import { deployPad as deployPadProxy } from "../scripts/deployPad";
+
 const E18 = 10n ** 18n;
 const TOTAL_SUPPLY = 1_000_000_000n * E18;
 const MAX_WALLET = TOTAL_SUPPLY / 50n; // 2%, during the anti-snipe window
@@ -51,12 +53,12 @@ async function deployRealUniswap() {
 async function deployPad() {
   const [deployer, treasury, creator, alice, bob, carol] = await ethers.getSigners();
   const { weth, v3Factory, npm, router } = await deployRealUniswap();
-  const pad = await (
-    await ethers.getContractFactory("PotatoPad")
-  ).deploy(
-    treasury.address, START_FDV, TOP_FDV, ANTI_SNIPE_BLOCKS,
-    v3Factory.target, npm.target, weth.target, deployer.address, []
-  );
+  const { pad } = await deployPadProxy({
+    treasury: treasury.address, startFdvWei: START_FDV, topFdvWei: TOP_FDV,
+    antiSnipeBlocks: ANTI_SNIPE_BLOCKS, v3Factory: v3Factory.target,
+    positionManager: npm.target, weth: weth.target, owner: deployer.address,
+    bannedWords: [],
+  });
   const locker = await ethers.getContractAt("PotatoFeeLocker", await pad.locker());
   return { deployer, treasury, creator, alice, bob, carol, weth, v3Factory, npm, router, pad, locker };
 }
